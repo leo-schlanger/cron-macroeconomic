@@ -1,11 +1,23 @@
 """
-Módulo de deduplicação de notícias sem IA.
-Usa normalização de texto e hashing para detectar duplicatas.
+Deduplicação sem IA.
+
+Cascata usada por agregadores (Media Cloud, GetNewsAPI) e adaptada ao
+tamanho deste cron (centenas de manchetes, não milhões):
+
+1. URL canónico (tracking fora) — duplicata exacta de link.
+2. Hash do título normalizado — mesma manchete, outra pontuação ou sufixo
+   de veículo (" - Reuters").
+3. Jaccard só se os números da manchete não discordam. 25 pb e 50 pb são
+   notícias diferentes; SimHash em manchete curta funde-as (o benchmark de
+   2025 da GetNewsAPI diz o mesmo). MinHash/LSH não compensa abaixo de ~1k
+   itens por janela.
+
+Números ficam no texto normalizado. A versão antiga apagava-os, e
+"alta de 25 pb" e "alta de 50 pb" caíam no mesmo hash.
 """
 import re
 import hashlib
 from typing import Optional, List, Set
-from datetime import datetime, timedelta
 
 # Stopwords comuns em inglês e português (para normalização)
 STOPWORDS = {
@@ -32,39 +44,72 @@ STOPWORDS = {
     'notícia', 'notícias', 'novo', 'nova', 'novos', 'novas'
 }
 
+# Sufixo " - Reuters" / " | CNBC". Só cai se a cauda for um veículo conhecido.
+# "Fed corta - mercados reagem" fica intacto.
+_OUTLETS = {
+    "reuters", "bloomberg", "cnbc", "financial times", "ft", "wsj",
+    "wall street journal", "the economist", "marketwatch", "yahoo finance",
+    "coindesk", "cointelegraph", "the block", "decrypt", "bbc", "bbc news",
+    "the guardian", "guardian", "nikkei", "nikkei asia", "al jazeera",
+    "associated press", "ap", "investing.com", "oilprice", "seeking alpha",
+    "blockworks", "bitcoin magazine", "cryptoslate", "politico", "politico eu",
+    "dw", "dw business", "handelsblatt", "euronews", "mint", "economic times",
+    "south china morning post", "scmp", "valor", "valor econômico",
+}
+_SUFFIX = re.compile(r"\s+[-–—|]\s+(.+)$")
+_NUM = re.compile(r"\d+(?:\.\d+)?%?")
+
+
+def strip_publisher_suffix(text: str) -> str:
+    """Tira ' - Nome do veículo' do fim do título. O resto fica."""
+    if not text:
+        return ""
+    match = _SUFFIX.search(text.strip())
+    if not match:
+        return text
+    tail = match.group(1).strip().lower()
+    tail = re.sub(r"^(the|www\.)\s+", "", tail)
+    if tail in _OUTLETS:
+        return text.strip()[:match.start()].rstrip()
+    return text
+
+
+def number_tokens(text: str) -> set:
+    """Números da manchete, sem o sinal de percentagem (5% e 5 contam igual)."""
+    return {raw.lower().rstrip("%") for raw in _NUM.findall(text or "")}
+
 
 def normalize_text(text: str) -> str:
     """
     Normaliza texto para comparação.
-    - Converte para minúsculas
-    - Remove pontuação
-    - Remove stopwords
-    - Remove espaços extras
+    - Tira sufixo de veículo
+    - Minúsculas, sem URL, sem pontuação
+    - Guarda números, decimais (0.25 → 0d25) e percentagens (5% → 5pct)
+    - Tira stopwords e palavras de 1–2 letras que não tenham dígito
+    - Ordena as palavras (a ordem da frase não importa)
     """
     if not text:
         return ""
 
-    # Minúsculas
-    text = text.lower()
-
-    # Remove URLs
+    text = strip_publisher_suffix(text).lower()
     text = re.sub(r'https?://\S+', '', text)
-
-    # Remove pontuação e caracteres especiais
+    text = text.replace('\u00a0', ' ')
+    text = re.sub(
+        r'(\d+(?:\.\d+)?)\s*(%|percent)(?!\w)',
+        lambda m: m.group(1).replace('.', 'd') + 'pct',
+        text,
+    )
+    text = re.sub(r'(\d)\.(\d+)', r'\1d\2', text)
     text = re.sub(r'[^\w\s]', ' ', text)
 
-    # Remove números isolados (mantém números em palavras como "covid19")
-    text = re.sub(r'\b\d+\b', '', text)
+    words = []
+    for word in text.split():
+        if any(ch.isdigit() for ch in word):
+            words.append(word)
+        elif word not in STOPWORDS and len(word) > 2:
+            words.append(word)
 
-    # Split em palavras
-    words = text.split()
-
-    # Remove stopwords e palavras muito curtas
-    words = [w for w in words if w not in STOPWORDS and len(w) > 2]
-
-    # Ordena palavras (para que ordem não importe)
     words.sort()
-
     return ' '.join(words)
 
 
@@ -83,12 +128,14 @@ def generate_content_fingerprint(title: str, description: str) -> str:
     Mais preciso que apenas o título.
     """
     combined = f"{title} {description}"
-    normalized = normalize_text(combined)
+    words = normalize_text(combined).split()
 
-    # Pega as 10 palavras mais significativas
-    words = normalized.split()[:10]
+    # As mais longas distinguem a notícia. split()[:10] depois do sort
+    # alfabético pegava "and"-vizinhos, não o conteúdo.
+    distinctive = sorted(words, key=lambda w: (-len(w), w))[:10]
+    distinctive.sort()
 
-    return hashlib.md5(' '.join(words).encode('utf-8')).hexdigest()[:16]
+    return hashlib.md5(' '.join(distinctive).encode('utf-8')).hexdigest()[:16]
 
 
 def extract_key_entities(text: str) -> Set[str]:
@@ -145,6 +192,92 @@ def calculate_similarity_score(title1: str, title2: str,
     return jaccard
 
 
+def _similarity_precomputed(words, entities, other_words, other_entities) -> float:
+    if not words or not other_words:
+        return 0.0
+    union = len(words | other_words)
+    jaccard = len(words & other_words) / union if union else 0.0
+    if entities and other_entities:
+        overlap = len(entities & other_entities) / max(len(entities), len(other_entities))
+        return (jaccard * 0.4) + (overlap * 0.6)
+    return jaccard
+
+
+class DedupIndex:
+    """Índice da janela recente. Hash e tokens calculados uma vez por notícia.
+
+    O fetch antigo renormalizava as ~300 manchetes a cada item novo.
+    """
+
+    def __init__(self, rows: Optional[List[dict]] = None):
+        self.by_hash: dict = {}
+        self.by_link: dict = {}
+        self.rows: list = []
+        for row in rows or []:
+            self.add(row)
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def add(self, row: dict) -> Optional[int]:
+        from html_parser import canonicalize_url
+
+        title = row.get('title') or ''
+        description = row.get('description') or ''
+        link = canonicalize_url(row.get('link') or '')
+        digest = generate_title_hash(title)
+        if digest in self.by_hash:
+            rec = self.by_hash[digest]
+            if link:
+                self.by_link.setdefault(link, rec)
+            return rec['id']
+        if link and link in self.by_link:
+            return self.by_link[link]['id']
+        blob = f"{title} {description}"
+        rec = {
+            'id': row.get('id'),
+            'title': title,
+            'numbers': number_tokens(title),
+            'words': frozenset(normalize_text(blob).split()),
+            'entities': extract_key_entities(blob),
+        }
+        self.rows.append(rec)
+        self.by_hash[digest] = rec
+        if link:
+            self.by_link[link] = rec
+        return None
+
+    def duplicate_of(self, title: str, description: str = '', link: str = '',
+                     threshold: float = 0.6) -> Optional[int]:
+        from html_parser import canonicalize_url
+
+        canonical = canonicalize_url(link) if link else ''
+        if canonical and canonical in self.by_link:
+            return self.by_link[canonical]['id']
+        digest = generate_title_hash(title)
+        hit = self.by_hash.get(digest)
+        if hit is not None:
+            return hit['id']
+
+        blob = f"{title} {description}"
+        words = set(normalize_text(blob).split())
+        if not words:
+            return None
+        entities = extract_key_entities(blob)
+        incoming = number_tokens(title)
+        best_id = None
+        best = 0.0
+        for rec in self.rows:
+            # Os dois lados trazem número e os conjuntos diferem: outra notícia.
+            if incoming and rec['numbers'] and incoming != rec['numbers']:
+                continue
+            score = _similarity_precomputed(words, entities, rec['words'], rec['entities'])
+            if score >= threshold and score > best:
+                best = score
+                best_id = rec['id']
+        return best_id
+
+
 def is_duplicate(new_title: str, new_desc: str,
                  existing_titles: List[dict],
                  threshold: float = 0.6) -> Optional[int]:
@@ -154,30 +287,15 @@ def is_duplicate(new_title: str, new_desc: str,
     Args:
         new_title: Título da nova notícia
         new_desc: Descrição da nova notícia
-        existing_titles: Lista de dicts com 'id', 'title', 'description'
+        existing_titles: Lista de dicts com 'id', 'title', 'description', 'link' opcional
         threshold: Limiar de similaridade (0.6 = 60% similar)
 
     Returns:
         ID da notícia duplicada ou None se não for duplicata
     """
-    new_hash = generate_title_hash(new_title)
-
-    for existing in existing_titles:
-        # Primeiro check: hash exato
-        existing_hash = generate_title_hash(existing['title'])
-        if new_hash == existing_hash:
-            return existing['id']
-
-        # Segundo check: similaridade
-        similarity = calculate_similarity_score(
-            new_title, existing['title'],
-            new_desc, existing.get('description', '')
-        )
-
-        if similarity >= threshold:
-            return existing['id']
-
-    return None
+    return DedupIndex(existing_titles).duplicate_of(
+        new_title, new_desc, threshold=threshold
+    )
 
 
 def get_recent_titles_for_dedup(conn, hours: int = 24) -> List[dict]:
@@ -193,7 +311,7 @@ def get_recent_titles_for_dedup(conn, hours: int = 24) -> List[dict]:
     # Otimização: busca apenas title (não description) e limite menor
     if is_postgres():
         cursor.execute("""
-            SELECT id, title
+            SELECT id, title, link
             FROM news
             WHERE fetched_at > NOW() - INTERVAL '1 hour' * %s
             ORDER BY fetched_at DESC
@@ -201,7 +319,7 @@ def get_recent_titles_for_dedup(conn, hours: int = 24) -> List[dict]:
         """, (hours,))
     else:
         cursor.execute("""
-            SELECT id, title
+            SELECT id, title, link
             FROM news
             WHERE fetched_at > datetime('now', ?)
             ORDER BY fetched_at DESC
@@ -210,9 +328,10 @@ def get_recent_titles_for_dedup(conn, hours: int = 24) -> List[dict]:
 
     rows = cursor.fetchall()
 
-    # Converter para lista de dicts (description vazia para compatibilidade)
+    # description fica vazia de propósito: a coluna é grande e o hash usa o título.
     if rows:
-        return [{'id': row[0], 'title': row[1], 'description': ''} for row in rows]
+        return [{'id': row[0], 'title': row[1], 'link': row[2] or '', 'description': ''}
+                for row in rows]
 
     return []
 
@@ -247,6 +366,10 @@ def group_similar_news(news_list: List[dict], threshold: float = 0.5) -> List[Li
                 news1['title'], news2['title'],
                 news1.get('description', ''), news2.get('description', '')
             )
+            n1 = number_tokens(news1.get('title') or '')
+            n2 = number_tokens(news2.get('title') or '')
+            if n1 and n2 and n1 != n2:
+                similarity = 0.0
 
             if similarity >= threshold:
                 group.append(news2)

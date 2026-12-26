@@ -17,7 +17,8 @@ from deduplication import (
     is_duplicate,
     group_similar_news,
     select_best_from_group,
-    deduplicate_news_for_blog
+    deduplicate_news_for_blog,
+    DedupIndex,
 )
 
 
@@ -183,6 +184,32 @@ class TestIsDuplicate:
     def test_empty_existing_list(self):
         result = is_duplicate("Some Title", "", [])
         assert result is None
+
+    def test_different_magnitudes_are_not_the_same_story(self):
+        existing = [{"id": 1, "title": "Fed raises rates by 25 bps", "description": ""}]
+        assert is_duplicate("Fed raises rates by 50 bps", "", existing) is None
+
+    def test_same_decision_different_outlet_suffix(self):
+        assert generate_title_hash("Fed holds rates - Reuters") == generate_title_hash("Fed holds rates")
+
+    def test_numbers_survive_normalization(self):
+        assert "25" in normalize_text("Fed raises rates by 25 bps").split()
+        assert "50" in normalize_text("Fed raises rates by 50 bps").split()
+        assert normalize_text("CPI rose 0.25 percent") == normalize_text("CPI rose 0.25%")
+
+
+class TestDedupIndex:
+    def test_tracking_url_matches_canonical_link(self):
+        index = DedupIndex([
+            {"id": 4, "title": "Oil jumps", "link": "https://www.oilprice.com/a", "description": ""}
+        ])
+        assert index.duplicate_of("Something else", "", "https://oilprice.com/a?utm_source=rss") == 4
+
+    def test_fingerprint_uses_distinctive_tokens(self):
+        short = generate_content_fingerprint("Fed", "a b c d e")
+        long = generate_content_fingerprint("Fed", "quantitativetightening announcement")
+        assert short != long
+        assert generate_content_fingerprint("Fed holds", "oil") == generate_content_fingerprint("Fed holds", "oil")
 
 
 class TestGroupSimilarNews:

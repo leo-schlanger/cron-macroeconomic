@@ -468,8 +468,9 @@ def process_single_news(news: dict) -> bool:
     try:
         logger.info(f"Processando: {news['title'][:50]}...")
 
-        # Combinar título e descrição para contexto
-        full_content = f"{news.get('description', '')} {news.get('content', '')}"
+        # Combinar título e descrição para contexto, já sem HTML de feed antigo
+        from html_parser import clean_html
+        full_content = clean_html(f"{news.get('description', '')} {news.get('content', '')}")
 
         # Reescrever com IA
         rewritten = rewrite_news(

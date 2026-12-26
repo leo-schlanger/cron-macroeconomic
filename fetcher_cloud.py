@@ -12,10 +12,10 @@ from database_supabase import (
     get_active_sources, get_keywords, insert_news, update_source_fetch, get_connection
 )
 from deduplication import (
-    generate_title_hash, get_recent_titles_for_dedup, is_duplicate
+    DedupIndex, get_recent_titles_for_dedup,
 )
 from utils import retry, request_limiter, logger, Timer, RetryError
-from html_parser import clean_html
+from html_parser import canonicalize_url, prepare_text_fields
 
 REQUEST_TIMEOUT = 15
 USER_AGENT = "MacroNewsCron/1.0"
@@ -40,43 +40,43 @@ SOURCE_CATEGORY_WEIGHT = {
     "oceania": 1.0,
 }
 
-# Cache de títulos recentes para deduplicação
-_recent_titles_cache = None
+# Índice de dedup da corrida (hashes já calculados).
+_dedup_index: Optional[DedupIndex] = None
 _cache_time = None
+_EPOCH = datetime.min.replace(tzinfo=timezone.utc)
 
 
-def get_recent_titles_cached(conn=None):
-    """Retorna títulos recentes com cache de 5 minutos. Reutiliza conn se passado."""
-    global _recent_titles_cache, _cache_time
+def get_recent_titles_cached(conn=None) -> DedupIndex:
+    """Índice das últimas 24h, refeito no máximo a cada 5 minutos."""
+    global _dedup_index, _cache_time
 
     now = datetime.now()
 
-    # Atualizar cache se expirado ou não existe
-    if _recent_titles_cache is None or _cache_time is None or \
+    if _dedup_index is None or _cache_time is None or \
        (now - _cache_time).total_seconds() > 300:
         own_conn = conn is None
         if own_conn:
             conn = get_connection()
         try:
-            # Otimização: 24h é suficiente para dedup (era 72h)
-            _recent_titles_cache = get_recent_titles_for_dedup(conn, hours=24)
+            rows = get_recent_titles_for_dedup(conn, hours=24)
         finally:
             if own_conn:
                 conn.close()
+        _dedup_index = DedupIndex(rows)
         _cache_time = now
-        logger.info(f"[Dedup] Cache atualizado: {len(_recent_titles_cache)} títulos")
+        logger.info(f"[Dedup] Cache atualizado: {len(_dedup_index)} títulos")
 
-    return _recent_titles_cache
+    return _dedup_index
 
 
-def add_to_cache(news_id: int, title: str, description: str):
-    """Adiciona notícia ao cache local."""
-    global _recent_titles_cache
-    if _recent_titles_cache is not None:
-        _recent_titles_cache.append({
+def add_to_cache(news_id: int, title: str, description: str, link: str = ""):
+    """Adiciona notícia ao índice local para o resto da corrida."""
+    if _dedup_index is not None:
+        _dedup_index.add({
             'id': news_id,
             'title': title,
-            'description': description
+            'description': description,
+            'link': link,
         })
 
 
@@ -91,12 +91,21 @@ def calculate_priority(title: str, description: str, positive_keywords: list = N
 
 
 def parse_date(date_str: str) -> Optional[datetime]:
+    """Data do RSS sempre em UTC. Misturar naive e aware rebenta o sort do feed."""
     if not date_str:
         return None
     try:
-        return date_parser.parse(date_str)
+        parsed = date_parser.parse(date_str)
     except (ValueError, TypeError, OverflowError):
         return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def entry_sort_key(entry) -> datetime:
+    published = parse_date(entry.get("published") or entry.get("pubDate") or entry.get("updated"))
+    return published or _EPOCH
 
 
 @retry(
@@ -137,32 +146,32 @@ def process_feed(source: dict, positive_kw: list, negative_kw: list, conn=None) 
             stats["news_count"] = len(feed.entries)
             stats["stale_count"] = 0
 
-            # Ordenar entries por data (mais recentes primeiro)
-            def entry_date_key(e):
-                d = parse_date(e.get("published") or e.get("pubDate") or e.get("updated"))
-                return d or datetime.min
-
-            feed.entries.sort(key=entry_date_key, reverse=True)
+            feed.entries.sort(key=entry_sort_key, reverse=True)
 
             # Cutoff de freshness: ignorar notícias muito antigas
             freshness_cutoff = datetime.now(tz=timezone.utc) - timedelta(hours=MAX_NEWS_AGE_HOURS)
 
             # Carregar títulos recentes para deduplicação
-            recent_titles = get_recent_titles_cached(conn=conn)
+            recent = get_recent_titles_cached(conn=conn)
 
             for entry in feed.entries:
-                title = clean_html(entry.get("title", ""))
-                link = entry.get("link", "")
+                link = canonicalize_url(entry.get("link", ""))
+                raw_content = ""
+                if entry.get("content"):
+                    raw_content = entry["content"][0].get("value", "")
+                fields = prepare_text_fields(
+                    entry.get("title", ""),
+                    entry.get("summary", "") or entry.get("description", ""),
+                    raw_content,
+                    entry.get("author", ""),
+                )
+                title = fields["title"]
+                description = fields["description"]
+                content = fields["content"]
                 if not title or not link:
                     continue
 
-                description = clean_html(entry.get("summary", "") or entry.get("description", ""))
-                content = ""
-                if entry.get("content"):
-                    content = clean_html(entry["content"][0].get("value", ""))
-
-                # Verificar duplicata por similaridade de título
-                duplicate_id = is_duplicate(title, description, recent_titles, threshold=0.6)
+                duplicate_id = recent.duplicate_of(title, description, link, threshold=0.6)
                 if duplicate_id:
                     stats["duplicate_count"] += 1
                     continue
@@ -190,7 +199,7 @@ def process_feed(source: dict, positive_kw: list, negative_kw: list, conn=None) 
                     link=link,
                     description=description,
                     content=content,
-                    author=entry.get("author", ""),
+                    author=fields["author"],
                     published_at=published,
                     priority_score=weighted_score,
                     matched_keywords=matched,
@@ -200,7 +209,7 @@ def process_feed(source: dict, positive_kw: list, negative_kw: list, conn=None) 
                 if news_id:
                     stats["new_count"] += 1
                     # Adicionar ao cache para evitar duplicatas no mesmo batch
-                    add_to_cache(news_id, title, description)
+                    add_to_cache(news_id, title, description, link)
 
             stats["success"] = True
 
@@ -224,9 +233,9 @@ def process_feed(source: dict, positive_kw: list, negative_kw: list, conn=None) 
 
 
 def fetch_all_sources(category: str = None) -> list:
-    global _recent_titles_cache, _cache_time
+    global _dedup_index, _cache_time
     # Reset cache no início
-    _recent_titles_cache = None
+    _dedup_index = None
     _cache_time = None
 
     # Uma única conexão persistente para todo o run — evita centenas de
@@ -257,7 +266,7 @@ def fetch_all_sources(category: str = None) -> list:
                     pass
                 conn = get_connection()
                 # Invalidar cache de dedup para recarregar com a nova conexão
-                _recent_titles_cache = None
+                _dedup_index = None
                 _cache_time = None
                 result = process_feed(source, positive_kw, negative_kw, conn=conn)
 

@@ -251,9 +251,10 @@ TRIAGE_TOOL = {
 
 
 def build_triage_prompt(candidates: list[dict], recent_titles: list[str]) -> str:
+    from html_parser import clean_html
     lines = ["MANCHETES CANDIDATAS (id | fonte | título | resumo):"]
     for c in candidates:
-        desc = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", c.get("description") or "")).strip()[:200]
+        desc = clean_html(c.get("description") or "")[:200]
         lines.append(f"{c['id']} | {c['source_name']} | {c['title']} | {desc}")
     lines.append("")
     lines.append("JÁ PUBLICADO NAS ÚLTIMAS 24H:")
@@ -332,7 +333,8 @@ ARTICLE_TOOL = {
 
 
 def build_article_prompt(news: dict, triage: dict) -> str:
-    body = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", f"{news.get('description') or ''} {news.get('content') or ''}")).strip()
+    from html_parser import clean_html
+    body = clean_html(f"{news.get('description') or ''} {news.get('content') or ''}")
     return (
         f"NOTÍCIA DE REFERÊNCIA\nFonte: {news['source_name']}\nTítulo: {news['title']}\n"
         f"Publicada: {news.get('published_at') or 'n/d'}\nConteúdo: {body[:4000]}\n\n"

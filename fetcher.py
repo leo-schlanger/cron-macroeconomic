@@ -10,7 +10,7 @@ from database import (
     update_source_fetch, get_connection
 )
 from utils import retry, request_limiter, logger, Timer, RetryError
-from html_parser import clean_html
+from html_parser import canonicalize_url, prepare_text_fields
 
 
 # Configurações
@@ -109,22 +109,23 @@ def process_feed(source: dict, positive_keywords: list, negative_keywords: list)
             stats["news_count"] = len(feed.entries)
 
             for entry in feed.entries:
-                title = clean_html(entry.get("title", ""))
-                link = entry.get("link", "")
+                link = canonicalize_url(entry.get("link", ""))
+                raw_content = ""
+                if entry.get("content"):
+                    raw_content = entry["content"][0].get("value", "")
+                fields = prepare_text_fields(
+                    entry.get("title", ""),
+                    entry.get("summary", "") or entry.get("description", ""),
+                    raw_content,
+                    entry.get("author", ""),
+                )
+                title = fields["title"]
+                description = fields["description"]
+                content = fields["content"]
+                author = fields["author"]
 
                 if not title or not link:
                     continue
-
-                description = clean_html(
-                    entry.get("summary", "") or
-                    entry.get("description", "")
-                )
-
-                content = clean_html(
-                    entry.get("content", [{}])[0].get("value", "") if entry.get("content") else ""
-                )
-
-                author = entry.get("author", "")
 
                 published = parse_date(
                     entry.get("published", "") or

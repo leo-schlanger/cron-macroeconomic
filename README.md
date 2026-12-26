@@ -24,7 +24,7 @@ This project is a high-efficiency news aggregator designed to monitor global eco
 *   **Intelligent Prioritization**: Uses customized keyword scores to highlight critical events (e.g., Fed decisions, SEC regulations, GDP shifts).
 *   **Multi-Source Agnostic**: Monitors 61 sources across Macro Global, Crypto, Central Banks, and regional news (Europe, Asia, LATAM, etc.).
 *   **Dual Storage Engine**: Supports local **SQLite** for development and **Supabase (PostgreSQL)** for production.
-*   **Smart Deduplication**: Custom normalization and hashing algorithm to prevent duplicate stories without the cost of LLM tokens.
+*   **Smart Deduplication**: URL canónico (sem `utm`/`feedType`), hash de título que **preserva números** (25 pb ≠ 50 pb) e Jaccard só quando os números não discordam. Sem LLM.
 *   **AI Content Processor**: Automatically rewrites news into professional blog format in both **English** and **Portuguese (PT-BR)**, including automatic tag generation and lead image extraction.
 *   **Zero-Cost Infrastructure**: Designed to run entirely on free tiers (GitHub Actions + Supabase).
 

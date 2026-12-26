@@ -40,9 +40,26 @@ class TestCleanHtml:
         assert clean_html(html) == "Text with spaces"
 
     def test_handle_script_tags(self):
-        html = "<p>Safe</p><script>alert('xss')</script><p>Text</p>"
+        html = "<p>Safe</p><script>alert('xss')</script><style>.x{color:red}</style><p>Text</p>"
         result = clean_html(html)
-        assert "alert" not in result or "Safe" in result
+        assert "alert" not in result
+        assert "color" not in result
+        assert "Safe" in result and "Text" in result
+
+    def test_strips_rss_boilerplate(self):
+        html = "<p>Fed holds rates.</p> The post Fed holds appeared first on Example Blog."
+        result = clean_html(html)
+        assert result.startswith("Fed holds rates")
+        assert "appeared first" not in result
+
+    def test_canonicalize_drops_tracking_and_www(self):
+        from html_parser import canonicalize_url
+        url = "https://www.Reuters.com/article/story/?utm_source=rss&feedType=RSS&id=9"
+        assert canonicalize_url(url) == "https://reuters.com/article/story?id=9"
+
+    def test_clip_keeps_short_text(self):
+        from html_parser import clip_text
+        assert clip_text("Fed holds", 50) == "Fed holds"
 
     def test_preserve_text_between_tags(self):
         html = "<p>First</p><p>Second</p>"

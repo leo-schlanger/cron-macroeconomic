@@ -1,8 +1,15 @@
 """
 Módulo de parsing HTML robusto usando BeautifulSoup.
 Substitui parsing baseado em regex por soluções mais confiáveis.
+
+Limpeza alinhada ao que agregadores de notícia fazem antes de guardar
+(Media Cloud, pipelines de RSS): tirar script/estilo, boilerplate de feed
+e parâmetros de tracking no URL. Não baixa a página inteira — o cron só
+vê o item RSS, então readability/trafilatura não entram aqui.
 """
+from html import unescape
 from typing import Optional, List
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import re
 
 try:
@@ -10,6 +17,33 @@ try:
     HAS_BS4 = True
 except ImportError:
     HAS_BS4 = False
+
+# Caps applied at ingest. The curator only reads ~4k chars of body.
+TITLE_MAX = 400
+DESCRIPTION_MAX = 2000
+CONTENT_MAX = 8000
+AUTHOR_MAX = 200
+
+_NOISE_TAGS = ("script", "style", "noscript", "iframe", "svg", "form")
+_INVISIBLE = re.compile(r"[\u200b\u200c\u200d\ufeff]")
+# RSS footers that are not the story. Kept narrow so real sentences survive.
+_BOILERPLATE = (
+    re.compile(r"\bthe post .+ appeared first on .+$", re.I),
+    re.compile(r"\(appeared first on [^)]+\)", re.I),
+    re.compile(r"\bcontinue reading(\s+.*)?$", re.I),
+    re.compile(r"\bread more(\s+at\b.*)?$", re.I),
+    re.compile(r"\bclick here to (read|subscribe|share).*$", re.I),
+    re.compile(r"\bsubscribe to (our|the) .+$", re.I),
+    re.compile(r"\bsign up for (our|the) .+$", re.I),
+    re.compile(r"\bshare this (article|story|post)\b.*$", re.I),
+    re.compile(r"\[…\]|\[\.\.\.\]"),
+)
+# Query keys that never identify the article (Media Cloud / Reuters RSS).
+_DROP_QUERY = re.compile(
+    r"^(utm_|mc_|fbclid$|gclid$|gbraid$|wbraid$|yclid$|igshid$|_ga$|"
+    r"ref$|ref_src$|soc_src$|cmpid$|si$|feedtype$|feedname$)",
+    re.I,
+)
 
 
 def _is_valid_image_url(url: str) -> bool:
@@ -19,9 +53,23 @@ def _is_valid_image_url(url: str) -> bool:
     return url.startswith(('http://', 'https://', '//'))
 
 
+def _drop_noise(soup) -> None:
+    for tag in soup.find_all(_NOISE_TAGS):
+        tag.decompose()
+
+
+def strip_boilerplate(text: str) -> str:
+    """Remove rodapés típicos de RSS. Não mexe no miolo da notícia."""
+    if not text:
+        return ""
+    for rx in _BOILERPLATE:
+        text = rx.sub(" ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def clean_html(text: str) -> str:
     """
-    Remove tags HTML de um texto de forma segura.
+    Remove tags HTML, script/style e boilerplate de feed.
 
     Args:
         text: Texto com possíveis tags HTML
@@ -33,17 +81,72 @@ def clean_html(text: str) -> str:
         return ""
 
     if HAS_BS4:
-        # Usar BeautifulSoup para parsing robusto
-        soup = BeautifulSoup(text, 'html.parser')
-        # Extrair texto, preservando espaços entre elementos
-        clean = soup.get_text(separator=' ')
+        soup = BeautifulSoup(text, "html.parser")
+        _drop_noise(soup)
+        clean = soup.get_text(separator=" ")
     else:
-        # Fallback para regex (menos confiável)
-        clean = re.sub(r'<[^>]+>', ' ', text)
+        clean = re.sub(
+            r"<(script|style|noscript)\b[^>]*>.*?</\1>",
+            " ",
+            text,
+            flags=re.I | re.S,
+        )
+        clean = re.sub(r"<[^>]+>", " ", clean)
+        clean = unescape(clean)
 
-    # Normalizar espaços
-    clean = re.sub(r'\s+', ' ', clean)
-    return clean.strip()
+    clean = _INVISIBLE.sub("", clean).replace("\xa0", " ")
+    clean = re.sub(r"\s+", " ", clean).strip()
+    return strip_boilerplate(clean)
+
+
+def clip_text(text: str, limit: int) -> str:
+    """Corta no último espaço antes do limite. Sem reticências (não vão para o hash)."""
+    text = text or ""
+    if not limit or len(text) <= limit:
+        return text
+    cut = text[:limit].rsplit(" ", 1)[0]
+    return (cut or text[:limit]).rstrip()
+
+
+def prepare_text_fields(title: str, description: str = "", content: str = "",
+                        author: str = "") -> dict:
+    """Limpa e limita os campos que entram na tabela news."""
+    return {
+        "title": clip_text(clean_html(title), TITLE_MAX),
+        "description": clip_text(clean_html(description), DESCRIPTION_MAX),
+        "content": clip_text(clean_html(content), CONTENT_MAX),
+        "author": clip_text(clean_html(author), AUTHOR_MAX),
+    }
+
+
+def canonicalize_url(url: str) -> str:
+    """URL estável para dedup e UNIQUE(link).
+
+    Minúsculas no host, sem fragmento, sem www, sem query de tracking
+    (utm_*, fbclid, feedType/feedName da Reuters). O path fica como veio:
+    alguns sites distinguem maiúsculas. Query que identifica o artigo fica.
+    """
+    if not url:
+        return ""
+    raw = url.strip()
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return raw
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return raw
+    host = parts.hostname.lower() if parts.hostname else parts.netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if parts.port and parts.port not in (80, 443):
+        host = f"{host}:{parts.port}"
+    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=False)
+             if not _DROP_QUERY.match(k)]
+    query.sort()
+    path = parts.path or ""
+    if len(path) > 1 and path.endswith("/"):
+        path = path[:-1]
+    return urlunsplit((parts.scheme.lower(), host, path, urlencode(query), ""))
 
 
 def extract_og_image(html: str) -> Optional[str]:
