@@ -185,6 +185,28 @@ def test_run_respects_daily_cap_and_marks_everything(monkeypatch):
     assert ([2, 3], "skipped") in marks and ([1], "completed") in marks
 
 
+def test_save_failure_marks_the_news_and_the_run_goes_on(monkeypatch):
+    marks = []
+    monkeypatch.setattr(curator, "published_today", lambda: 0)
+    monkeypatch.setattr(curator, "get_candidates", lambda: [
+        {"id": i, "title": f"t{i}", "source_name": "FT", "category": "macro_global", "link": f"l{i}"} for i in (1, 2)])
+    monkeypatch.setattr(curator, "recent_titles", lambda: [])
+    monkeypatch.setattr(curator, "mark", lambda ids, status, msg=None: marks.append((ids, status, msg)))
+    monkeypatch.setattr(curator, "structured",
+                        lambda *a, **k: ({"items": [item(1, 9, "nfp"), item(2, 8, "fed")]}, "lite"))
+    monkeypatch.setattr(curator, "provider_chain", lambda task: [("flash", lambda *a: GOOD)])
+    monkeypatch.setattr("processor.extract_image_from_content", lambda c, l: None)
+
+    def save(**k):
+        if k["news_id"] == 1:
+            raise RuntimeError("duplicate key")
+        return 101
+    monkeypatch.setattr("database_blog.save_blog_post", save)
+    stats = curator.run()
+    assert (stats["published"], stats["errors"], stats["save_errors"]) == (1, 1, 1)
+    assert ([1], "error", "duplicate key") in marks and ([2], "completed", None) in marks
+
+
 def test_quality_failure_tries_next_provider_then_keeps_best_draft(monkeypatch):
     english_title = dict(GOOD, title_pt="Eurozone inflation hits three-year high",
                          title_en="Eurozone inflation hits three-year high")

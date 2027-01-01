@@ -490,7 +490,8 @@ def mark(news_ids: list[int], status: str, message: str | None = None) -> None:
 # ─── run ─────────────────────────────────────────────────────
 
 def run(dry_run: bool = False) -> dict:
-    stats = {"candidates": 0, "ranked": 0, "published": 0, "drafts": 0, "errors": 0}
+    stats = {"candidates": 0, "ranked": 0, "published": 0, "drafts": 0, "errors": 0,
+             "save_errors": 0}
     slots = max(0, min(PER_RUN, DAILY_MAX - published_today()))
     logger.info(f"[curator] vagas nesta rodada: {slots} (máx {PER_RUN}/rodada, {DAILY_MAX}/dia)")
     if slots <= 0:
@@ -540,15 +541,22 @@ def run(dry_run: bool = False) -> dict:
             stats["errors"] += 1
             continue
         status = "draft" if problems else "published"
-        post_id = save_blog_post(
-            news_id=news["id"], title_pt=art["title_pt"], content_pt=art["content_pt"],
-            title_en=art["title_en"], content_en=art["content_en"],
-            summary_pt=art["summary_pt"], summary_en=art["summary_en"],
-            image_url=extract_image_from_content(news.get("content") or "", news["link"]),
-            source_url=news["link"], source_name=news["source_name"], category=news["category"],
-            tags=art.get("tags") or [], priority_score=float(impact.get(news["id"], item["impact"])),
-            status=status,
-        )
+        try:
+            post_id = save_blog_post(
+                news_id=news["id"], title_pt=art["title_pt"], content_pt=art["content_pt"],
+                title_en=art["title_en"], content_en=art["content_en"],
+                summary_pt=art["summary_pt"], summary_en=art["summary_en"],
+                image_url=extract_image_from_content(news.get("content") or "", news["link"]),
+                source_url=news["link"], source_name=news["source_name"], category=news["category"],
+                tags=art.get("tags") or [], priority_score=float(impact.get(news["id"], item["impact"])),
+                status=status,
+            )
+        except Exception as e:  # one bad post must not take the rest of the run down
+            logger.error(f"  gravação falhou: {type(e).__name__}: {str(e)[:200]}")
+            mark([news["id"]], "error", str(e)[:500])
+            stats["errors"] += 1
+            stats["save_errors"] += 1
+            continue
         mark([news["id"]], "completed", "; ".join(problems) or None)
         if problems:
             stats["drafts"] += 1
@@ -590,5 +598,5 @@ if __name__ == "__main__":
     args = p.parse_args()
     if args.command == "preview":
         preview()
-    else:
-        run(dry_run=args.command == "dry-run")
+    elif run(dry_run=args.command == "dry-run")["save_errors"]:
+        raise SystemExit(1)  # keep the cron monitor alerting on database failures

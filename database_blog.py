@@ -279,14 +279,23 @@ def save_blog_post(
     priority_score: float,
     status: str = "published",
 ) -> int:
-    """Salva post do blog processado (``status='draft'`` fica fora do blog até revisão)."""
+    """Salva post do blog processado (``status='draft'`` fica fora do blog até revisão).
+
+    Idempotente por notícia: se ``news_id`` já tem post, devolve o id existente.
+    """
     conn = get_connection()
     try:
         cursor = conn.cursor()
 
+        ph = "%s" if is_postgres() else "?"
+        cursor.execute(f"SELECT id FROM blog_posts WHERE news_id = {ph} ORDER BY id LIMIT 1", (news_id,))
+        existing = cursor.fetchone()
+        if existing:
+            return existing[0]
+
         # Gerar slugs
-        slug_pt = generate_slug(title_pt)
-        slug_en = generate_slug(title_en)
+        slug_pt = unique_slug(cursor, "slug_pt", title_pt, news_id)
+        slug_en = unique_slug(cursor, "slug_en", title_en, news_id)
 
         tags_str = json.dumps(tags) if tags else None
 
@@ -408,6 +417,20 @@ def generate_slug(title: str) -> str:
     slug = slug.strip('-')
 
     return slug[:100]  # Limitar tamanho
+
+
+def unique_slug(cursor, column: str, title: str, news_id: int) -> str:
+    """Slug do título; se outro post já o usa, acrescenta o news_id (estável entre tentativas).
+
+    Recurring news (daily central bank fixings) get the same title weeks apart.
+    """
+    slug = generate_slug(title)
+    ph = "%s" if is_postgres() else "?"
+    cursor.execute(f"SELECT 1 FROM blog_posts WHERE {column} = {ph}", (slug,))
+    if not cursor.fetchone():
+        return slug
+    suffix = f"-{news_id}"
+    return (slug[:100 - len(suffix)].rstrip("-") + suffix).lstrip("-")
 
 
 def get_blog_stats() -> dict:
